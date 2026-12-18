@@ -1,16 +1,26 @@
 # publish-release.ps1
+# Builds the Windows (win-x64) and Linux (linux-x64) release from the same commit.
+# Requires PowerShell 7 (pwsh): the Linux archive is written with System.Formats.Tar
+# so the executable bit survives, which Compress-Archive / ZIP cannot do.
+#Requires -Version 7.0
 param(
     [Parameter(Mandatory=$true)]
     [string]$Version,
     [switch]$SkipTests,
-    [switch]$CreateZip
+    [Alias("CreateZip")]
+    [switch]$CreateArchives
 )
 
 $ErrorActionPreference = "Stop"
-$publishDir = "./publish"
+$runtimes = @("win-x64", "linux-x64")
+$publishRoot = "./publish"
+$releasesDir = "./releases"
 $testDir = "./publish-test"
 $port = 15162
 $projectFile = "WinWhisperServer.csproj"
+
+# Files in the Linux build that must be executable (mode 755)
+$linuxExecutables = @("WinWhisperServer")
 
 function Stop-ServerProcess {
     param($Process)
@@ -31,62 +41,125 @@ function Stop-ServerProcess {
     }
 }
 
-Write-Host "=== WinWhisperServer Release $Version ===" -ForegroundColor Cyan
+function Publish-Runtime {
+    param(
+        [string]$Runtime,
+        [string]$OutputDir
+    )
+
+    dotnet publish $projectFile -c Release -r $Runtime --self-contained true -p:PublishSingleFile=true -o $OutputDir -v quiet
+
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "FAIL: Publish for $Runtime failed" -ForegroundColor Red
+        exit 1
+    }
+
+    # Copy appsettings (not included in single-file)
+    Copy-Item "appsettings.json" $OutputDir -Force
+
+    # The Linux build of Faster Whisper XXL has no .exe extension
+    if ($Runtime -like "linux-*") {
+        $settingsPath = Join-Path $OutputDir "appsettings.json"
+        $settings = Get-Content $settingsPath -Raw
+        $patched = $settings -replace '("ExecutablePath"\s*:\s*"[^"]*?)\.exe"', '$1"'
+
+        if ($patched -eq $settings) {
+            Write-Host "  WARN: ExecutablePath in appsettings.json not adjusted for Linux (no .exe found)" -ForegroundColor Yellow
+        }
+
+        Set-Content $settingsPath $patched -NoNewline
+    }
+}
+
+function Test-ServerStartup {
+    param(
+        [string]$Name,
+        [string]$WorkingDirectory
+    )
+
+    $exePath = (Resolve-Path "$testDir/WinWhisperServer.exe").Path
+    $process = Start-Process -FilePath $exePath -ArgumentList "--urls", "http://localhost:$port" -WorkingDirectory $WorkingDirectory -PassThru
+
+    try {
+        Start-Sleep -Seconds 3
+        $null = Invoke-RestMethod "http://localhost:$port/api/settings" -TimeoutSec 5
+        Write-Host "  PASS: $Name" -ForegroundColor Green
+    } catch {
+        Write-Host "  FAIL: $Name - $_" -ForegroundColor Red
+        Stop-ServerProcess $process
+        exit 1
+    }
+
+    Stop-ServerProcess $process
+}
+
+# Writes a .tar.gz with Unix permissions: directories and listed executables 755, everything else 644
+function New-TarGzArchive {
+    param(
+        [string]$SourceDir,
+        [string]$DestinationPath,
+        [string[]]$ExecutableFiles
+    )
+
+    $root = (Resolve-Path $SourceDir).Path
+    $dirMode = [System.IO.UnixFileMode]493   # 0755
+    $fileMode = [System.IO.UnixFileMode]420  # 0644
+
+    $fileStream = [System.IO.File]::Create((Join-Path (Get-Location) $DestinationPath))
+    $gzip = [System.IO.Compression.GZipStream]::new($fileStream, [System.IO.Compression.CompressionLevel]::Optimal)
+    $tar = [System.Formats.Tar.TarWriter]::new($gzip, [System.Formats.Tar.TarEntryFormat]::Pax, $false)
+
+    try {
+        foreach ($item in Get-ChildItem $root -Recurse -Force | Sort-Object FullName) {
+            $relativePath = [System.IO.Path]::GetRelativePath($root, $item.FullName).Replace('\', '/')
+
+            if ($item.PSIsContainer) {
+                $entry = [System.Formats.Tar.PaxTarEntry]::new([System.Formats.Tar.TarEntryType]::Directory, "$relativePath/")
+                $entry.Mode = $dirMode
+                $tar.WriteEntry($entry)
+                continue
+            }
+
+            $dataStream = [System.IO.File]::OpenRead($item.FullName)
+            try {
+                $entry = [System.Formats.Tar.PaxTarEntry]::new([System.Formats.Tar.TarEntryType]::RegularFile, $relativePath)
+                $entry.DataStream = $dataStream
+                $entry.Mode = if ($ExecutableFiles -contains $relativePath) { $dirMode } else { $fileMode }
+                $entry.ModificationTime = $item.LastWriteTimeUtc
+                $tar.WriteEntry($entry)
+            } finally {
+                $dataStream.Dispose()
+            }
+        }
+    } finally {
+        $tar.Dispose()
+        $gzip.Dispose()
+        $fileStream.Dispose()
+    }
+}
+
+Write-Host "=== WinWhisperServer Release $Version ($($runtimes -join ', ')) ===" -ForegroundColor Cyan
 
 # =============================================================================
-# STEP 1: Smoke Tests
+# STEP 1: Smoke Tests (Windows build only, the Linux build cannot run here)
 # =============================================================================
 if (-not $SkipTests) {
-    Write-Host "`n=== Running Smoke Tests ===" -ForegroundColor Cyan
+    Write-Host "`n=== Running Smoke Tests (win-x64) ===" -ForegroundColor Cyan
 
     # Clean test directory
     if (Test-Path $testDir) {
         Remove-Item -Recurse -Force $testDir
     }
 
-    # Publish to test directory
     Write-Host "Publishing test build..."
-    dotnet publish $projectFile -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o $testDir -v quiet
+    Publish-Runtime -Runtime "win-x64" -OutputDir $testDir
 
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "FAIL: Publish failed" -ForegroundColor Red
-        exit 1
-    }
-
-    # Copy appsettings (not included in single-file)
-    Copy-Item "appsettings.json" $testDir
-
-    # Test normal startup
     Write-Host "`nTest 1: Normal startup..."
-    $process = Start-Process -FilePath "$testDir/WinWhisperServer.exe" -ArgumentList "--urls", "http://localhost:$port" -PassThru
+    Test-ServerStartup -Name "Server started and responded" -WorkingDirectory (Get-Location).Path
 
-    try {
-        Start-Sleep -Seconds 3
-        $null = Invoke-RestMethod "http://localhost:$port/api/settings" -TimeoutSec 5
-        Write-Host "  PASS: Server started and responded" -ForegroundColor Green
-    } catch {
-        Write-Host "  FAIL: Server did not respond - $_" -ForegroundColor Red
-        Stop-ServerProcess $process
-        exit 1
-    }
-
-    Stop-ServerProcess $process
-
-    # Test service-like startup (from system32)
+    # Services run from system32, not from the executable's folder
     Write-Host "`nTest 2: Windows Service simulation..."
-    $process = Start-Process -FilePath "$testDir/WinWhisperServer.exe" -ArgumentList "--urls", "http://localhost:$port" -WorkingDirectory "C:\Windows\System32" -PassThru
-
-    try {
-        Start-Sleep -Seconds 3
-        $null = Invoke-RestMethod "http://localhost:$port/api/settings" -TimeoutSec 5
-        Write-Host "  PASS: Server started from system32" -ForegroundColor Green
-    } catch {
-        Write-Host "  FAIL: Server did not start from system32 - $_" -ForegroundColor Red
-        Stop-ServerProcess $process
-        exit 1
-    }
-
-    Stop-ServerProcess $process
+    Test-ServerStartup -Name "Server started from system32" -WorkingDirectory "C:\Windows\System32"
 
     # Cleanup test directory
     Start-Sleep -Seconds 1  # Extra safety margin
@@ -100,86 +173,103 @@ if (-not $SkipTests) {
 # =============================================================================
 Write-Host "`n=== Preparing Publish Directory ===" -ForegroundColor Cyan
 
-if (Test-Path $publishDir) {
+if (Test-Path $publishRoot) {
     Write-Host "Cleaning existing publish directory..."
-    Remove-Item -Recurse -Force $publishDir
+    Remove-Item -Recurse -Force $publishRoot
 }
 
 # =============================================================================
-# STEP 3: Publish
+# STEP 3: Publish all runtimes
 # =============================================================================
-Write-Host "`n=== Publishing Release Build ===" -ForegroundColor Cyan
+foreach ($runtime in $runtimes) {
+    Write-Host "`n=== Publishing Release Build ($runtime) ===" -ForegroundColor Cyan
 
-dotnet publish $projectFile -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o $publishDir -v quiet
+    $publishDir = "$publishRoot/$runtime"
+    Publish-Runtime -Runtime $runtime -OutputDir $publishDir
 
-if ($LASTEXITCODE -ne 0) {
-    Write-Host "FAIL: Publish failed" -ForegroundColor Red
-    exit 1
-}
-
-# Copy additional files
-Copy-Item "appsettings.json" $publishDir -Force
-
-# Ensure wwwroot is present (should be automatic, but verify)
-if (-not (Test-Path "$publishDir/wwwroot")) {
-    Write-Host "WARN: wwwroot missing, copying manually..." -ForegroundColor Yellow
-    Copy-Item -Recurse "wwwroot" "$publishDir/wwwroot"
-}
-
-# Create whisper placeholder
-if (-not (Test-Path "$publishDir/whisper")) {
-    New-Item -ItemType Directory -Path "$publishDir/whisper" | Out-Null
-    Write-Host "Created empty whisper/ directory"
-}
-
-# =============================================================================
-# STEP 4: Create ZIP (optional)
-# =============================================================================
-if ($CreateZip) {
-    Write-Host "`n=== Creating Release ZIP ===" -ForegroundColor Cyan
-
-    $zipName = "WinWhisperServer_v${Version}_win-x64.zip"
-    $zipPath = "./releases/$zipName"
-
-    # Create releases folder if needed
-    if (-not (Test-Path "./releases")) {
-        New-Item -ItemType Directory -Path "./releases" | Out-Null
+    # Ensure wwwroot is present (should be automatic, but verify)
+    if (-not (Test-Path "$publishDir/wwwroot")) {
+        Write-Host "WARN: wwwroot missing, copying manually..." -ForegroundColor Yellow
+        Copy-Item -Recurse "wwwroot" "$publishDir/wwwroot"
     }
 
-    # Remove old zip if exists
-    if (Test-Path $zipPath) {
-        Remove-Item $zipPath
+    # Create whisper placeholder
+    if (-not (Test-Path "$publishDir/whisper")) {
+        New-Item -ItemType Directory -Path "$publishDir/whisper" | Out-Null
+        Write-Host "Created empty whisper/ directory"
     }
 
-    # Create zip excluding whisper contents
-    $tempDir = "./temp-release"
-    if (Test-Path $tempDir) { Remove-Item -Recurse -Force $tempDir }
+    Write-Host "Published: $publishDir" -ForegroundColor Green
+}
 
-    Copy-Item -Recurse $publishDir $tempDir
+# =============================================================================
+# STEP 4: Create archives + checksums (optional)
+# =============================================================================
+$archives = @()
 
-    # Empty the whisper folder (keep folder, remove contents)
-    Get-ChildItem "$tempDir/whisper" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+if ($CreateArchives) {
+    Write-Host "`n=== Creating Release Archives ===" -ForegroundColor Cyan
 
-    # Remove logs if any
-    Remove-Item -Recurse -Force "$tempDir/logs" -ErrorAction SilentlyContinue
+    if (-not (Test-Path $releasesDir)) {
+        New-Item -ItemType Directory -Path $releasesDir | Out-Null
+    }
 
-    Compress-Archive -Path "$tempDir/*" -DestinationPath $zipPath
-    Remove-Item -Recurse -Force $tempDir
+    foreach ($runtime in $runtimes) {
+        $isLinux = $runtime -like "linux-*"
+        $extension = if ($isLinux) { "tar.gz" } else { "zip" }
+        $archivePath = "$releasesDir/WinWhisperServer_v${Version}_$runtime.$extension"
 
-    Write-Host "Created: $zipPath" -ForegroundColor Green
+        if (Test-Path $archivePath) {
+            Remove-Item $archivePath
+        }
+
+        # Stage a copy without whisper contents and logs
+        $tempDir = "./temp-release"
+        if (Test-Path $tempDir) { Remove-Item -Recurse -Force $tempDir }
+
+        Copy-Item -Recurse "$publishRoot/$runtime" $tempDir
+        Get-ChildItem "$tempDir/whisper" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
+        Remove-Item -Recurse -Force "$tempDir/logs" -ErrorAction SilentlyContinue
+
+        if ($isLinux) {
+            New-TarGzArchive -SourceDir $tempDir -DestinationPath $archivePath -ExecutableFiles $linuxExecutables
+        } else {
+            Compress-Archive -Path "$tempDir/*" -DestinationPath $archivePath
+        }
+
+        Remove-Item -Recurse -Force $tempDir
+
+        $archives += $archivePath
+        Write-Host "Created: $archivePath" -ForegroundColor Green
+    }
+
+    # Checksums in sha256sum format, verifiable on Linux with: sha256sum -c <file>
+    # Written with LF line endings, sha256sum would otherwise treat the CR as part of the file name
+    $checksumPath = "$releasesDir/WinWhisperServer_v${Version}_SHA256SUMS.txt"
+    $checksumLines = $archives | ForEach-Object {
+        "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant())  $(Split-Path $_ -Leaf)"
+    }
+    [System.IO.File]::WriteAllText((Join-Path (Get-Location) $checksumPath), ($checksumLines -join "`n") + "`n")
+
+    Write-Host "Created: $checksumPath" -ForegroundColor Green
 }
 
 # =============================================================================
 # Done
 # =============================================================================
 Write-Host "`n=== Release $Version Ready ===" -ForegroundColor Green
-Write-Host "Location: $publishDir"
 
-if ($CreateZip) {
-    Write-Host "ZIP: $zipPath"
+foreach ($runtime in $runtimes) {
+    Write-Host "Location ($runtime): $publishRoot/$runtime"
+}
+
+if ($CreateArchives) {
+    Write-Host "Archives:"
+    $archives | ForEach-Object { Write-Host "  $_" }
+    Write-Host "  $checksumPath"
 }
 
 Write-Host "`nNext steps:"
-Write-Host "  1. Test the published exe manually if needed"
+Write-Host "  1. Test the published builds manually if needed (Linux build was not smoke-tested)"
 Write-Host "  2. Commit and tag: git tag v$Version && git push --tags"
-Write-Host "  3. Create GitHub release"
+Write-Host "  3. Create GitHub release and upload all archives plus the checksum file"

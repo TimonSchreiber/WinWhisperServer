@@ -1,4 +1,5 @@
 using Serilog;
+using Serilog.Settings.Configuration;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
@@ -11,9 +12,21 @@ var config = new ConfigurationBuilder()
     .AddJsonFile("appsettings.json", optional: false, reloadOnChange: true)
     .Build();
 
-Log.Logger = new LoggerConfiguration()
-    .ReadFrom.Configuration(config)
-    .CreateLogger();
+var loggerConfiguration = new LoggerConfiguration()
+    .ReadFrom.Configuration(config);
+
+// Platform-specific sinks (Windows: Event Log, Linux: console output for the systemd journal) live in
+// their own sections, so the same appsettings.json works on both platforms
+var platformLogSection = OperatingSystem.IsWindows() ? "SerilogWindows"
+                       : OperatingSystem.IsLinux() ? "SerilogLinux"
+                       : null;
+
+if (platformLogSection is not null && config.GetSection(platformLogSection).Exists())
+{
+    loggerConfiguration.ReadFrom.Configuration(config, new ConfigurationReaderOptions { SectionName = platformLogSection });
+}
+
+Log.Logger = loggerConfiguration.CreateLogger();
 
 try
 {
@@ -23,8 +36,10 @@ try
 
     builder.Host.UseSerilog();
 
-    // Run as Windows Service
+    // Run as Windows Service or systemd service. Each call only takes effect on its own platform
+    // when started by its service manager, so no OS check is needed here
     builder.Host.UseWindowsService();
+    builder.Host.UseSystemd();
 
     // Bind settings from appsettings.json
     var whisperSettings = builder.Configuration.GetSection("Whisper").Get<WhisperSettings>() ?? new WhisperSettings();
@@ -269,7 +284,7 @@ try
             var fileToTranscribe = filePath;
             if (whisperSettings.NormalizeAudio)
             {
-                var ffmpegExe = Path.Combine(Path.GetDirectoryName(exePath)!, "ffmpeg.exe");
+                var ffmpegExe = ResolveFfmpegPath(whisperSettings.FfmpegPath, exePath, contentRootPath);
                 var normalizedPath = Path.Combine(
                     job.RequestDir,
                     $"normalized_{Path.GetFileNameWithoutExtension(filePath)}.{whisperSettings.NormalizeOutputExtension}"
@@ -552,6 +567,7 @@ record WhisperSettings
     public string[] OutputFormats { get; set; } = [];
     public bool NormalizeAudio { get; set; } = true;
     public string NormalizeOutputExtension { get; set; } = "wav";
+    public string FfmpegPath { get; set; } = "";
     public string FfmpegArguments { get; set; } = "-y -i \"{input}\" -ar 16000 -ac 1 \"{output}\"";
 }
 
@@ -585,6 +601,23 @@ partial class Program
     // are exactly what NormalizeAudio exists to work around
     [GeneratedRegex(@"Duration:\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)")]
     private static partial Regex FfmpegHeaderDurationRegex();
+
+    // Empty: platform default. Windows uses the ffmpeg.exe shipped next to Faster Whisper XXL,
+    // other platforms the system ffmpeg from PATH. A bare name ("ffmpeg") is resolved via PATH,
+    // anything containing a directory relative to the content root (absolute paths stay as they are)
+    private static string ResolveFfmpegPath(string configuredPath, string whisperExePath, string contentRootPath)
+    {
+        if (string.IsNullOrWhiteSpace(configuredPath))
+        {
+            return OperatingSystem.IsWindows()
+                ? Path.Combine(Path.GetDirectoryName(whisperExePath)!, "ffmpeg.exe")
+                : "ffmpeg";
+        }
+
+        return Path.GetFileName(configuredPath) == configuredPath
+            ? configuredPath
+            : Path.Combine(contentRootPath, configuredPath);
+    }
 
     // Characters Windows rejects in file names, applied on every OS so behaviour doesn't depend on where it runs
     private static readonly HashSet<char> InvalidFileNameChars =

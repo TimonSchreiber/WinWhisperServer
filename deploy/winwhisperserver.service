@@ -1,0 +1,37 @@
+# systemd unit for WinWhisperServer on Linux
+# Install: sudo cp deploy/winwhisperserver.service /etc/systemd/system/
+#          sudo systemctl daemon-reload && sudo systemctl enable --now winwhisperserver
+
+[Unit]
+Description=WinWhisperServer (faster-whisper transcription service)
+After=network.target
+
+[Service]
+# UseSystemd() reports "ready" to systemd once Kestrel is listening
+Type=notify
+User=winwhisper
+Group=winwhisper
+
+# Content root: uploads/, logs/, stats/ and whisper/ are resolved relative to this folder
+WorkingDirectory=/opt/winwhisperserver
+ExecStart=/opt/winwhisperserver/WinWhisperServer --urls http://127.0.0.1:5162
+
+Restart=on-failure
+RestartSec=5
+# Give running jobs time to shut down cleanly
+TimeoutStopSec=30
+
+# CPU: transcription uses all cores it can get. These settings let other services on the
+# server go first when the CPU is busy, without slowing transcription down when it is idle
+CPUWeight=20
+Nice=10
+# Optional hard limit, applies even when the server is idle (200% = at most two cores):
+# CPUQuota=200%
+
+Environment=DOTNET_NOLOGO=1
+
+# Secrets (e.g. API keys) can be kept out of appsettings.json:
+# EnvironmentFile=-/etc/winwhisperserver/env
+
+[Install]
+WantedBy=multi-user.target

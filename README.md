@@ -11,7 +11,7 @@ A Windows web server for speech-to-text transcription, powered by [Faster Whispe
 - Audio normalization to fix broken/malformed audio files before transcription
 - Warnings when the audio processor reports issues with a file
 - Usage statistics page (job counts, transcribed hours, processing speed) with CSV export
-- Can run as Windows Service
+- Can run as Windows Service or as systemd service on Linux
 
 ---
 
@@ -126,6 +126,81 @@ When running as a service, logs are written to the `logs/` folder and optionally
 
 ---
 
+## Running on Linux
+
+The application also runs on Linux (x64) as a systemd service. Transcription works on CPU; a GPU is optional.
+
+### Requirements
+
+- **Faster Whisper XXL, Linux build** in the `whisper/` folder (the Windows `.exe` does not run on Linux). Make it executable: `chmod +x whisper/faster-whisper-xxl`
+- **ffmpeg** from the package manager, e.g. `sudo apt install ffmpeg`
+- **libicu**, usually preinstalled (e.g. `sudo apt install libicu74` on Ubuntu 24.04)
+- No .NET installation needed when using the self-contained build
+
+### Build
+
+The release script builds the Linux version together with the Windows version (see [Release Script](#release-script)) and produces `WinWhisperServer_v<version>_linux-x64.tar.gz`. To build it manually:
+
+```bash
+dotnet publish WinWhisperServer.csproj -c Release -r linux-x64 --self-contained true -p:PublishSingleFile=true -o ./publish/linux-x64
+```
+
+### Configuration
+
+The Linux executable has no `.exe` extension. The release script already adjusts this in the Linux build's `appsettings.json`; for manual builds, set it yourself:
+```json
+"Whisper": {
+  "ExecutablePath": "whisper/faster-whisper-xxl",
+  "FfmpegPath": ""
+}
+```
+
+An empty `FfmpegPath` uses the system `ffmpeg` from `PATH`.
+
+Logging works as on Windows: log files are written to `logs/`. Instead of the Windows Event Log, the `SerilogLinux` section writes to the console, which systemd stores in its journal (see [Logging](#logging)).
+
+### Install as systemd Service
+
+```bash
+# Service user and installation folder
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin winwhisper
+sudo mkdir -p /opt/winwhisperserver
+sudo tar -xzf WinWhisperServer_v<version>_linux-x64.tar.gz -C /opt/winwhisperserver
+sudo chown -R winwhisper:winwhisper /opt/winwhisperserver
+
+# Service
+sudo cp deploy/winwhisperserver.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now winwhisperserver
+```
+
+### Manage the Service
+
+```bash
+sudo systemctl status winwhisperserver    # Status
+sudo systemctl restart winwhisperserver   # Restart (e.g. after changing appsettings.json)
+sudo systemctl stop winwhisperserver      # Stop
+journalctl -u winwhisperserver -f         # Live log output (journal)
+```
+
+### CPU Usage
+
+Transcription on CPU uses all available cores. So that other services on the same server are not slowed down, the service unit lowers its priority:
+
+| Setting | Effect |
+|---------|--------|
+| `CPUWeight=20` | Under load, other services (default weight 100) get CPU time first. No effect while the server is idle |
+| `Nice=10` | Lower process priority, same idea at process level |
+| `CPUQuota=200%` | Optional hard limit (here: at most two cores), applies even when the server is idle. Commented out by default |
+
+After changing the unit file: `sudo systemctl daemon-reload && sudo systemctl restart winwhisperserver`. Keep `Jobs:MaxConcurrent` at 1 on CPU-only servers; parallel jobs compete for the same cores.
+
+### Behind an Existing Web Server
+
+The service unit binds to `127.0.0.1:5162`, so it is only reachable through a reverse proxy. `deploy/nginx-winwhisperserver.conf` contains an example for nginx. Keep the proxy's upload limit (`client_max_body_size` for nginx, `LimitRequestBody` for Apache) at least as high as `MaxFileSizeMB`, otherwise large uploads are rejected by the proxy before they reach the application.
+
+---
+
 ## Folder Structure
 
 ```
@@ -177,6 +252,7 @@ Edit `appsettings.json` to customize:
     "OutputFormats": ["json", "srt"],
     "NormalizeAudio": true,
     "NormalizeOutputExtension": "wav",
+    "FfmpegPath": "",
     "FfmpegArguments": "-y -i \"{input}\" -ar 16000 -ac 1 \"{output}\""
   },
   "Jobs": {
@@ -200,6 +276,7 @@ Edit `appsettings.json` to customize:
 | `OutputFormats` | List of formats to generate: srt, txt, json, vtt, lrc, tsv, text |
 | `NormalizeAudio` | Re-process audio through ffmpeg before transcription. Fixes broken headers from some recording devices. Default: true |
 | `NormalizeOutputExtension` | Output format for normalized audio. Only change this if you also change `FfmpegArguments` to produce a different format. Default: wav |
+| `FfmpegPath` | Path to ffmpeg. Empty: `ffmpeg.exe` next to the Whisper executable on Windows, system `ffmpeg` from `PATH` on Linux. A bare name is looked up in `PATH`, other paths are relative to the application folder. Default: empty |
 | `FfmpegArguments` | ffmpeg command arguments. `{input}` and `{output}` are replaced at runtime. Default re-encodes to 16kHz mono WAV, which is Whisper's native format |
 | `MaxConcurrent` | Number of parallel transcriptions |
 | `CompletedJobRetentionMinutes` | How long to keep job results available after completion. Default: 10 |
@@ -230,6 +307,15 @@ To enable Windows Event Log logging, register the source once (requires Administ
 New-EventLog -LogName Application -Source "WinWhisperServer"
 ```
 
+### Platform-specific Sinks
+
+Sinks that only exist on one platform are configured in their own sections of `appsettings.json`, with the same structure as `Serilog`. The `Serilog` section applies everywhere; in addition, only the section for the current platform is read, so the same configuration file works on Windows and Linux:
+
+| Section | Read on | Default content |
+|---------|---------|-----------------|
+| `SerilogWindows` | Windows | Event Log (`JobStarted`, `JobFailed`) |
+| `SerilogLinux` | Linux | Console output, stored by systemd in the journal (`journalctl -u winwhisperserver`) |
+
 ### Configuration
 
 Configure logging in `appsettings.json`:
@@ -238,7 +324,6 @@ Configure logging in `appsettings.json`:
   "Serilog": {
     "Using": [
       "Serilog.Sinks.File",
-      "Serilog.Sinks.EventLog",
       "Serilog.Expressions"
     ],
     "MinimumLevel": {
@@ -267,7 +352,8 @@ Configure logging in `appsettings.json`:
 |------|----------|-----------------|
 | File (general) | `logs/general-.log` | All application logs |
 | File (jobs) | `logs/jobs-.log` | Job events only (optional) |
-| EventLog | Event Viewer → Application | Configurable (optional) |
+| EventLog | Event Viewer → Application (Windows) | Configurable (optional) |
+| Journal | `journalctl -u winwhisperserver` (Linux) | All application logs from Information |
 | Console | Terminal window | Not enabled by default |
 
 ### Event Types
@@ -413,30 +499,31 @@ Access at: http://localhost:5162
 dotnet publish -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o ./publish
 ```
 
-This creates a standalone `.exe` that includes the .NET runtime. Users don't need .NET installed.
+This creates a standalone `.exe` that includes the .NET runtime. Users don't need .NET installed. For Linux, use `-r linux-x64` (see [Running on Linux](#running-on-linux)).
 
 ### Release Script
 
-The `scripts/publish-release.ps1` script automates testing and publishing:
+The `scripts/publish-release.ps1` script automates testing and publishing. Every release is built for Windows (`win-x64`) and Linux (`linux-x64`) from the same commit. It requires [PowerShell 7](https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows) (`pwsh`), because the Linux archive is written with Unix file permissions.
 ```powershell
 # First time only: allow local scripts
 Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
 # Create release with smoke tests
-./scripts/publish-release.ps1 -Version "1.8.0"
+pwsh ./scripts/publish-release.ps1 -Version "1.8.0"
 
-# Create release with ZIP for GitHub
-./scripts/publish-release.ps1 -Version "1.8.0" -CreateZip
+# Create release with archives for GitHub (-CreateZip still works as an alias)
+pwsh ./scripts/publish-release.ps1 -Version "1.8.0" -CreateArchives
 
 # Skip tests (not recommended)
-./scripts/publish-release.ps1 -Version "1.8.0" -SkipTests
+pwsh ./scripts/publish-release.ps1 -Version "1.8.0" -SkipTests
 ```
 
 The script:
-- Runs smoke tests (normal startup + Windows Service simulation)
-- Publishes a clean build
+- Runs smoke tests on the Windows build (normal startup + Windows Service simulation). The Linux build cannot be started on Windows and is not smoke-tested
+- Publishes clean builds to `publish/win-x64/` and `publish/linux-x64/`
+- Sets `ExecutablePath` in the Linux build's `appsettings.json` to the name without `.exe`
 - Creates an empty `whisper/` placeholder
-- Optionally creates a release ZIP
+- Optionally creates the release archives in `releases/`: a `.zip` for Windows, a `.tar.gz` for Linux (main executable marked as executable) and a `SHA256SUMS.txt` with checksums
 
 ---
 
