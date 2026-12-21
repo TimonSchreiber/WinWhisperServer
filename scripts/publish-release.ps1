@@ -215,8 +215,8 @@ if ($CreateArchives) {
     }
 
     foreach ($runtime in $runtimes) {
-        $isLinux = $runtime -like "linux-*"
-        $extension = if ($isLinux) { "tar.gz" } else { "zip" }
+        $linuxOs = $runtime -like "linux-*"
+        $extension = if ($linuxOs) { "tar.gz" } else { "zip" }
         $archivePath = "$releasesDir/WinWhisperServer_v${Version}_$runtime.$extension"
 
         if (Test-Path $archivePath) {
@@ -231,7 +231,7 @@ if ($CreateArchives) {
         Get-ChildItem "$tempDir/whisper" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
         Remove-Item -Recurse -Force "$tempDir/logs" -ErrorAction SilentlyContinue
 
-        if ($isLinux) {
+        if ($linuxOs) {
             New-TarGzArchive -SourceDir $tempDir -DestinationPath $archivePath -ExecutableFiles $linuxExecutables
         } else {
             Compress-Archive -Path "$tempDir/*" -DestinationPath $archivePath
