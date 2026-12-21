@@ -523,7 +523,7 @@ The script:
 - Publishes clean builds to `publish/win-x64/` and `publish/linux-x64/`
 - Sets `ExecutablePath` in the Linux build's `appsettings.json` to the name without `.exe`
 - Creates an empty `whisper/` placeholder
-- Optionally creates the release archives in `releases/`: a `.zip` for Windows, a `.tar.gz` for Linux (main executable marked as executable) and a `SHA256SUMS.txt` with checksums
+- Optionally creates the release files in `releases/v<version>/`: a `.zip` for Windows, a `.tar.gz` for Linux (main executable marked as executable) and a `SHA256SUMS.txt` with checksums
 
 ---
 

@@ -207,21 +207,24 @@ foreach ($runtime in $runtimes) {
 # =============================================================================
 $archives = @()
 
+# All files of one release are grouped in their own folder, e.g. releases/v1.12.0/
+$releaseDir = "$releasesDir/v$Version"
+
 if ($CreateArchives) {
     Write-Host "`n=== Creating Release Archives ===" -ForegroundColor Cyan
 
-    if (-not (Test-Path $releasesDir)) {
-        New-Item -ItemType Directory -Path $releasesDir | Out-Null
+    # Start from an empty folder, so no files from an earlier run of the same version remain
+    if (Test-Path $releaseDir) {
+        Write-Host "Cleaning existing $releaseDir..."
+        Remove-Item -Recurse -Force $releaseDir
     }
+    New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
 
     foreach ($runtime in $runtimes) {
-        $linuxOs = $runtime -like "linux-*"
-        $extension = if ($linuxOs) { "tar.gz" } else { "zip" }
-        $archivePath = "$releasesDir/WinWhisperServer_v${Version}_$runtime.$extension"
-
-        if (Test-Path $archivePath) {
-            Remove-Item $archivePath
-        }
+        # Target platform of the build.
+        $targetsLinux = $runtime -like "linux-*"
+        $extension = if ($targetsLinux) { "tar.gz" } else { "zip" }
+        $archivePath = "$releaseDir/WinWhisperServer_v${Version}_$runtime.$extension"
 
         # Stage a copy without whisper contents and logs
         $tempDir = "./temp-release"
@@ -231,7 +234,7 @@ if ($CreateArchives) {
         Get-ChildItem "$tempDir/whisper" -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force
         Remove-Item -Recurse -Force "$tempDir/logs" -ErrorAction SilentlyContinue
 
-        if ($linuxOs) {
+        if ($targetsLinux) {
             New-TarGzArchive -SourceDir $tempDir -DestinationPath $archivePath -ExecutableFiles $linuxExecutables
         } else {
             Compress-Archive -Path "$tempDir/*" -DestinationPath $archivePath
@@ -245,7 +248,7 @@ if ($CreateArchives) {
 
     # Checksums in sha256sum format, verifiable on Linux with: sha256sum -c <file>
     # Written with LF line endings, sha256sum would otherwise treat the CR as part of the file name
-    $checksumPath = "$releasesDir/WinWhisperServer_v${Version}_SHA256SUMS.txt"
+    $checksumPath = "$releaseDir/WinWhisperServer_v${Version}_SHA256SUMS.txt"
     $checksumLines = $archives | ForEach-Object {
         "$((Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant())  $(Split-Path $_ -Leaf)"
     }
@@ -264,12 +267,19 @@ foreach ($runtime in $runtimes) {
 }
 
 if ($CreateArchives) {
-    Write-Host "Archives:"
-    $archives | ForEach-Object { Write-Host "  $_" }
-    Write-Host "  $checksumPath"
+    $releaseFiles = $archives + $checksumPath
+
+    Write-Host "Release files ($releaseDir):"
+    $releaseFiles | ForEach-Object { Write-Host "  $(Split-Path $_ -Leaf)" }
 }
 
 Write-Host "`nNext steps:"
 Write-Host "  1. Test the published builds manually if needed (Linux build was not smoke-tested)"
 Write-Host "  2. Commit and tag: git tag v$Version && git push --tags"
-Write-Host "  3. Create GitHub release and upload all archives plus the checksum file"
+
+if ($CreateArchives) {
+    Write-Host "  3. Create GitHub release and upload all files from $releaseDir, or as draft via GitHub CLI:"
+    Write-Host "     gh release create v$Version $($releaseFiles -join ' ') --draft"
+} else {
+    Write-Host "  3. Create GitHub release (run again with -CreateArchives to build the release files)"
+}
